@@ -1760,22 +1760,27 @@ function renderDraftAsForm(d){
     const M=d.mon;
 
     let days, hrs, mins;
-    if(d.mergedCount && d.mergedCount > 1){
+    if(d.days != null || d.hrs != null || d.mins != null){
+      // 最優先:沿用當初存下來的共計(含使用者手動改過的值),重畫時不再重算
+      days = +d.days || 0;
+      hrs  = +d.hrs  || 0;
+      mins = +d.mins || 0;
+    }else if(d.mergedCount && d.mergedCount > 1){
       // 合併多天的年假:每天 8 小時 = mergedCount 日
       days = d.mergedCount;
       hrs = 0;
       mins = 0;
-    }else{
-      // 單日:沿用扣 1 小時休息的規則
+    }else if(endMon && endMon !== M){
+      // 跨月的舊資料無法用「日數差」推算,保守沿用原本的連續時間算法
       const start = new Date(2000, M-1, d.day, +sH, +sM);
       let end = new Date(2000, endMon-1, endDay, +eH, +eM);
       let diffMin = (end-start)/60000; if(diffMin<0) diffMin+=1440;
       if(diffMin>300) diffMin-=60;
-      const totalMin = Math.round(diffMin);
-      days = Math.floor(totalMin/480);
-      const remMin = totalMin - days*480;
-      hrs = Math.floor(remMin/60);
-      mins = remMin%60;
+      ({ days, hrs, mins } = minutesToDHM(Math.round(diffMin)));
+    }else{
+      // 沒存共計的舊資料:用修正後的規則重算(同日/夜班/多日都正確)
+      const totalMin = leaveTotalMinutes(+d.day, +sH||0, +sM||0, endDay, +eH||0, +eM||0);
+      ({ days, hrs, mins } = minutesToDHM(totalMin));
     }
 
     tmp.innerHTML = `
@@ -1999,24 +2004,51 @@ function renderDynFields(){
    產生假單（寫入右側 A4）
    ========================================================= */
 /* 自動計算請假共計：依起訖日期+時間。
-   規則：每天扣 1 小時休息（若該日時鐘差 > 5 小時，視為跨越午休），8 小時 = 1 日。 */
+   三種情況分開算（都以「每天扣 1 小時午休、8 小時 = 1 日」為原則）：
+   1. 同一天（迄日 = 起日）：共計 = 迄時 − 起時。若時鐘差 > 5 小時視為含 1 小時午休，扣掉。
+      若迄時早於起時（同日卻填反）→ 當成跨午夜夜班，加 24 小時再算。
+   2. 跨午夜夜班（迄日 = 起日+1 且 迄時 ≤ 起時）：整段連續，加 24 小時後扣午休。
+   3. 多日請假（其餘「迄日 > 起日」的情形，例如 7 日~11 日特休）：
+      每一天都是一個獨立的工作日，不把夜晚也算進去。
+      每天工時 = 迄時 − 起時（> 5 小時扣 1 小時午休），再乘以涵蓋天數（迄日 − 起日 + 1）。 */
+function leaveTotalMinutes(sd, sh, sm, ed, eh, em){
+  const startMin = sh*60 + sm;
+  const endMin   = eh*60 + em;
+  const dayGap   = ed - sd;                 // 迄日 − 起日（同月）
+  const cutLunch = m => (m > 300 ? m - 60 : m);   // 時鐘差 > 5 小時 → 扣 1 小時午休
+
+  // 跨午夜夜班：只跨一天、且迄時不晚於起時 → 視為一整段連續時間
+  if(dayGap === 1 && endMin <= startMin){
+    return Math.round(cutLunch(endMin - startMin + 24*60));
+  }
+  // 同一天（或資料填反）
+  if(dayGap <= 0){
+    let m = endMin - startMin;
+    if(m < 0) m += 24*60;                   // 迄早於起 → 當成跨午夜夜班
+    if(m <= 0) return 0;
+    return Math.round(cutLunch(m));
+  }
+  // 多日請假：每天獨立算一個工作日，再乘以天數（不把過夜時間算進去）
+  let perDay = endMin - startMin;
+  if(perDay <= 0) return 0;
+  perDay = cutLunch(perDay);
+  return Math.round(perDay * (dayGap + 1));
+}
+
+/* 把總分鐘換成 日/時/分（8 小時 = 1 日） */
+function minutesToDHM(totalMin){
+  const days = Math.floor(totalMin / (8*60));
+  const remMin = totalMin - days*8*60;
+  return { days, hrs: Math.floor(remMin/60), mins: remMin%60 };
+}
+
 function calcLeaveTotal(){
-  const M = mon();
   const sd=+val('f_startDay'), sh=+val('f_sh'), sm=+val('f_sm');
   const ed=+val('f_endDay'),   eh=+val('f_eh'), em=+val('f_em');
   if(!sd||!ed||val('f_sh')===''||val('f_eh')==='') return;
-  const start = new Date(2000, (M||1)-1, sd, sh||0, sm||0);
-  let end   = new Date(2000, (M||1)-1, ed, eh||0, em||0);
-  let diffMin = (end - start)/60000;
-  if(diffMin < 0) diffMin += 24*60;   // 迄早於起 → 跨日（夜班）
-  if(diffMin <= 0) return;
-  // 扣午休：時鐘差超過 5 小時（300 分）視為含 1 小時休息
-  if(diffMin > 300) diffMin -= 60;
-  const totalMin = Math.round(diffMin);
-  const days = Math.floor(totalMin / (8*60));
-  const remMin = totalMin - days*8*60;
-  const hrs = Math.floor(remMin/60);
-  const mins = remMin%60;
+  const totalMin = leaveTotalMinutes(sd, sh||0, sm||0, ed, eh||0, em||0);
+  if(totalMin <= 0) return;
+  const { days, hrs, mins } = minutesToDHM(totalMin);
   const set=(id,v)=>{ const e=document.getElementById(id); if(e) e.value = v||''; };
   set('f_days', days||'');
   set('f_hrs', hrs||'');
@@ -2100,6 +2132,11 @@ function generate(){
     otHours:   type === 'ot' ? (val('f_oth') || null) : null,
     otMinutes: type === 'ot' ? (val('f_otm') || null) : null,
     endDay: val('f_endDay') || null,
+    // 請假單:記下「畫面上的共計」(含自動算與使用者手動改的值),不存的話
+    // 雲端同步回來或重整時會被重算蓋掉,手動修的天數就不見了。
+    days: type === 'leave' ? (val('f_days') || null) : null,
+    hrs:  type === 'leave' ? (val('f_hrs')  || null) : null,
+    mins: type === 'leave' ? (val('f_mins') || null) : null,
   };
 
   PRINT_LIST.push({html:unit, label, draft});
@@ -2654,6 +2691,8 @@ async function bootstrapCloud(){
           sourceCode: d.sourceCode,
           agent: d.agent, note: d.note, otherReason: d.otherReason,
           missKind: d.missKind, missTime: d.missTime,
+          // 請假單:載回畫面上的共計(含手動改過的),重畫時不再重算
+          days: d.days, hrs: d.hrs, mins: d.mins,
           // 加班單:實際填的加班起訖與共計
           otStart: d.otStart, otEnd: d.otEnd, otHours: d.otHours, otMinutes: d.otMinutes,
           // 多段與連續合併必要欄位
@@ -2760,6 +2799,10 @@ async function syncAddToPrintList(draft, label){
       missKind: draft.missKind || null,
       missTime: draft.missTime || null,
       shift: draft.shift || null,
+      // 請假單:存下共計,載回來才不會被重算蓋掉(含手動改的天數)
+      days: draft.days || null,
+      hrs: draft.hrs || null,
+      mins: draft.mins || null,
       // 加班單:實際填的加班起訖與共計(不存的話載回來會被班表時間蓋掉)
       otStart: draft.otStart || null,
       otEnd: draft.otEnd || null,
@@ -2933,6 +2976,8 @@ async function renderCompletedFormView(id){
     reason: f.reason, comp: f.comp,
     agent: f.agent, note: f.note, otherReason: f.otherReason,
     shift: f.shift,
+    // 請假單:沿用員工/主管端存下的共計(有的話),沒有才重算
+    days: f.days, hrs: f.hrs, mins: f.mins,
     // 加班單:實際填的加班起訖與共計
     otStart: f.otStart, otEnd: f.otEnd, otHours: f.otHours, otMinutes: f.otMinutes,
     endMon: f.endMon, endDay: f.endDay,
